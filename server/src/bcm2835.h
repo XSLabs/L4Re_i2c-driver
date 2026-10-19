@@ -9,12 +9,11 @@
 #include <l4/cxx/bitfield>
 #include <l4/util/util.h>
 #include <l4/drivers/hw_mmio_register_block>
+#include <l4/re/util/object_registry>
 
 #include "debug.h"
 #include "controller.h"
 #include "util.h"
-
-#include <thread-l4>
 
 class Ctrl_bcm2835 : public Ctrl_base
 {
@@ -151,6 +150,10 @@ private:
     static l4_timeout_t timeout_100ms =
       l4_timeout(l4_timeout_from_us(100'000), l4_timeout_from_us(100'000));
 
+    // The receive only unmasks the interrupt at the IRQ object.
+    if (!_unmask_at_irq)
+      _icu->unmask(_irq_num);
+
     unsigned err = l4_ipc_error(_irq->receive(timeout_100ms), l4_utcb());
     if (err)
       {
@@ -194,20 +197,32 @@ private:
   void alloc_ctrl_resources(L4::Cap<L4vbus::Vbus> vbus, L4::Cap<L4::Icu> icu,
                             L4vbus::Device &dev, l4vbus_device_t &devinfo,
                             l4_addr_t &base, l4_addr_t &end,
-                            L4::Cap<L4::Irq> &irq, bool &unmask_at_irq,
-                            Dbg const &dbg);
+                            L4::Cap<L4::Irq> &irq, unsigned &irq_num,
+                            bool &unmask_at_irq, Dbg const &dbg);
+
+  /*
+   * An interrupt that arrives outside of a wait is received by the server
+   * loop. It is ignored, the transfers check the status anyway.
+   */
+  struct Irq_handler : L4::Irqep_t<Irq_handler>
+  {
+    void handle_irq() {}
+  };
 
   char const *_compatible = "brcm,bcm2835-i2c";
   L4drivers::Mmio_register_block<32> _regs;
   l4_addr_t _end;
   L4::Cap<L4::Irq> _irq;
+  Irq_handler _irq_handler;
+  L4::Cap<L4::Icu> _icu;
+  unsigned _irq_num = 0;
   bool _unmask_at_irq = false;
 };
 
-void Ctrl_bcm2835::setup(L4Re::Util::Object_registry *)
+void Ctrl_bcm2835::setup(L4Re::Util::Object_registry *registry)
 {
-  L4Re::chksys(_irq->bind_thread(Pthread::L4::cap(pthread_self()), 0xc00ffee),
-               "Failed to bind to controller IRQ to thread.");
+  L4Re::chkcap(registry->register_obj(&_irq_handler, _irq),
+               "Failed to bind the controller IRQ to the server thread.");
 
   Control c(this);
   c.i2c_en() = 1;
@@ -402,12 +417,14 @@ Ctrl_bcm2835::alloc_ctrl_resources(L4::Cap<L4vbus::Vbus> vbus,
                                    l4vbus_device_t &devinfo,
                                    l4_addr_t &base, l4_addr_t &end,
                                    L4::Cap<L4::Irq> &irq,
+                                   unsigned &irq_num,
                                    bool &unmask_at_irq,
                                    Dbg const &dbg)
 {
   base = 0;
   end = 0;
   irq = L4::Cap<L4::Irq>();
+  irq_num = 0;
 
   for (unsigned i = 0; i < devinfo.num_resources; ++i)
     {
@@ -424,6 +441,8 @@ Ctrl_bcm2835::alloc_ctrl_resources(L4::Cap<L4vbus::Vbus> vbus,
           }
         case L4VBUS_RESOURCE_IRQ:
           {
+            if (!irq.is_valid())
+              irq_num = res.start;
             alloc_irq_resource(icu, res, irq, dbg, unmask_at_irq);
             break;
           }
@@ -472,7 +491,8 @@ Ctrl_bcm2835::probe(L4::Cap<L4vbus::Vbus> vbus, L4::Cap<L4::Icu> icu)
   info().printf("Found a %s device.\n", _compatible);
 
   l4_addr_t base = 0UL;
-  alloc_ctrl_resources(vbus, icu, dev, devinfo, base, _end, _irq,
+  _icu = icu;
+  alloc_ctrl_resources(vbus, icu, dev, devinfo, base, _end, _irq, _irq_num,
                        _unmask_at_irq, info());
   _regs.set_base(base);
 
