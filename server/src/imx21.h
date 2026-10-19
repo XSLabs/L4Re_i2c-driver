@@ -15,7 +15,6 @@
 #include "controller.h"
 #include "util.h"
 
-#include <thread-l4>
 #include <cassert>
 
 namespace Imx21
@@ -167,8 +166,8 @@ private:
   void alloc_ctrl_resources(L4::Cap<L4vbus::Vbus> vbus, L4::Cap<L4::Icu> icu,
                             L4vbus::Device &dev, l4vbus_device_t &devinfo,
                             l4_addr_t &base, l4_addr_t &end,
-                            L4::Cap<L4::Irq> &irq, bool &unmask_at_irq,
-                            Dbg const &dbg);
+                            L4::Cap<L4::Irq> &irq, unsigned &irq_num,
+                            bool &unmask_at_irq, Dbg const &dbg);
 
   void clear_status()
   {
@@ -188,6 +187,10 @@ private:
   {
     static l4_timeout_t timeout_100ms =
       l4_timeout(l4_timeout_from_us(100'000), l4_timeout_from_us(100'000));
+
+    // The receive only unmasks the interrupt at the IRQ object.
+    if (!_unmask_at_irq)
+      _icu->unmask(_irq_num);
 
     unsigned err = l4_ipc_error(_irq->receive(timeout_100ms), l4_utcb());
     if (err)
@@ -258,9 +261,21 @@ private:
   bool process_irq(bool read, l4_uint8_t *byte, bool second_last, bool last);
 
 
+  /*
+   * An interrupt that arrives outside of a wait is received by the server
+   * loop. It is ignored, the transfers check the status anyway.
+   */
+  struct Irq_handler : L4::Irqep_t<Irq_handler>
+  {
+    void handle_irq() {}
+  };
+
   Mmio_regs _mmio_regs;
   l4_addr_t _end;
   L4::Cap<L4::Irq> _irq;
+  Irq_handler _irq_handler;
+  L4::Cap<L4::Icu> _icu;
+  unsigned _irq_num = 0;
   bool _unmask_at_irq = false;
 
   Addr_reg _addr;
@@ -274,10 +289,10 @@ private:
 
 
 void
-Ctrl_imx21::setup(L4Re::Util::Object_registry *)
+Ctrl_imx21::setup(L4Re::Util::Object_registry *registry)
 {
-  L4Re::chksys(_irq->bind_thread(Pthread::L4::cap(pthread_self()), 0x1d07ca4e),
-               "Failed to bind to controller IRQ to thread.");
+  L4Re::chkcap(registry->register_obj(&_irq_handler, _irq),
+               "Failed to bind the controller IRQ to the server thread.");
   L4Re::chkipc(_irq->unmask(), "Failed to unmask controller IRQ.");
 
   _fdr.ic() = 0x2a;
@@ -514,12 +529,14 @@ Ctrl_imx21::alloc_ctrl_resources(L4::Cap<L4vbus::Vbus> vbus,
                                 l4vbus_device_t &devinfo,
                                 l4_addr_t &base, l4_addr_t &end,
                                 L4::Cap<L4::Irq> &irq,
+                                unsigned &irq_num,
                                 bool &unmask_at_irq,
                                 Dbg const &dbg)
 {
   base = 0;
   end = 0;
   irq = L4::Cap<L4::Irq>();
+  irq_num = 0;
 
   for (unsigned i = 0; i < devinfo.num_resources; ++i)
     {
@@ -536,6 +553,8 @@ Ctrl_imx21::alloc_ctrl_resources(L4::Cap<L4vbus::Vbus> vbus,
           }
         case L4VBUS_RESOURCE_IRQ:
           {
+            if (!irq.is_valid())
+              irq_num = res.start;
             alloc_irq_resource(icu, res, irq, dbg, unmask_at_irq);
             break;
           }
@@ -567,7 +586,8 @@ Ctrl_imx21::probe(L4::Cap<L4vbus::Vbus> vbus, L4::Cap<L4::Icu> icu)
   info().printf("Found a %s device.\n", name());
 
   l4_addr_t base = 0UL;
-  alloc_ctrl_resources(vbus, icu, dev, devinfo, base, _end, _irq,
+  _icu = icu;
+  alloc_ctrl_resources(vbus, icu, dev, devinfo, base, _end, _irq, _irq_num,
                        _unmask_at_irq, info());
   _mmio_regs.regs.set_base(base);
 
