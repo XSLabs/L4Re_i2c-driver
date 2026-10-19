@@ -13,4 +13,11 @@ config I2C_DRIVER_IMX21
 	  Include support for the i.MX I2C controller (fsl,imx21-i2c and
 	  fsl,imx8mp-i2c), as found on the i.MX 8M family.
 
+config I2C_DRIVER_LPI2C
+	bool "i.MX LPI2C"
+	default y
+	help
+	  Include support for the i.MX LPI2C controller (fsl,imx95-lpi2c and
+	  fsl,imx7ulp-lpi2c), as found on the i.MX 93 and i.MX 95.
+
 endmenu

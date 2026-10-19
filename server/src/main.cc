@@ -21,6 +21,7 @@
 #include "controller.h"
 #include "bcm2835.h"
 #include "imx21.h"
+#include "lpi2c.h"
 
 // List of all supported controllers
 #ifdef CONFIG_I2C_DRIVER_RPI4
@@ -29,6 +30,10 @@ static Ctrl_bcm2835 __bcm2835;
 
 #ifdef CONFIG_I2C_DRIVER_IMX21
 static Imx21::Ctrl_imx21 __imx21;
+#endif
+
+#ifdef CONFIG_I2C_DRIVER_LPI2C
+static Lpi2c::Ctrl_lpi2c __lpi2c;
 #endif
 
 // Pointer to active controller

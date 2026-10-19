@@ -15,6 +15,7 @@ controller.
 
 ### Supported hardware I2C controllers
    - BCM2835, BCM2711
+   - i.MX LPI2C (i.MX93, i.MX95)
 
 
 <hr>
