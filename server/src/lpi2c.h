@@ -11,6 +11,7 @@
 #include <l4/util/util.h>
 #include <l4/sys/irq>
 #include <l4/sys/ipc.h>
+#include <l4/sys/kip.h>
 
 #include "debug.h"
 #include "controller.h"
@@ -31,6 +32,7 @@ enum Regs : unsigned
   Msr    = 0x14,
   Mier   = 0x18,
   Mcfgr1 = 0x24,
+  Mcfgr2 = 0x28,
   Mccr0  = 0x48,
   Mfcr   = 0x58,
   Mfsr   = 0x5c,
@@ -83,6 +85,16 @@ enum Cmd : l4_uint32_t
 
 enum { Mrdr_rxempty = 1u << 14 };
 
+/// Address byte of the general call: address 0, write.
+enum { General_call = 0x00 };
+
+enum Mcfgr2_bits : l4_uint32_t
+{
+  Mcfgr2_busidle_max = 0xfff,
+  Mcfgr2_filtscl_shift = 16,
+  Mcfgr2_filtsda_shift = 24,
+};
+
 /**
  * i.MX LPI2C controller in master mode, as found on the i.MX93 and i.MX95.
  *
@@ -119,8 +131,11 @@ private:
     Bus_speed_hz = 100000,
     Default_clock_hz = 24000000,
     Poll_interval_us = 20,
-    Poll_timeout_us = 100000, ///< longest wait for one event
+    Poll_timeout_us = 10000,  ///< longest wait for one event
+    Busy_timeout_us = 1000,   ///< longest wait for an idle bus
     Max_rx_chunk = 256,
+    Glitch_filter_cycles = 2,
+    Bus_idle_us = 100,
   };
 
   /*
@@ -135,17 +150,54 @@ private:
   l4_uint32_t rd(unsigned reg) { return _regs.read<l4_uint32_t>(reg); }
   void wr(unsigned reg, l4_uint32_t val) { _regs.write<l4_uint32_t>(val, reg); }
 
-  void configure_timing();
+  /// Compute the values of the configuration registers.
+  void setup_config();
+
+  /// Reset the controller and set it up.
+  void configure();
+
+  /// Reset the controller and free a bus that a device holds.
+  void recover();
+
+  bool bus_busy() { return rd(Msr) & (Msr_mbf | Msr_bbf); }
+
   void reset_fifos() { wr(Mcr, Mcr_men | Mcr_rtf | Mcr_rrf); }
   void clear_flags() { wr(Msr, Msr_flags); }
 
-  /// Sleep one polling interval, returns false when the timeout is reached.
-  bool poll_wait(unsigned *waited_us)
+  /// End of a wait, by the clock of the KIP.
+  class Deadline
   {
-    if (*waited_us >= Poll_timeout_us)
+  public:
+    explicit Deadline(unsigned us) : _end(now_us() + us) {}
+
+    bool passed() const { return now_us() >= _end; }
+
+    unsigned left_us() const
+    {
+      l4_uint64_t now = now_us();
+      return now < _end ? _end - now : 0;
+    }
+
+  private:
+    static l4_uint64_t now_us() { return l4_kip_clock(l4_kip()); }
+
+    l4_uint64_t _end;
+  };
+
+  /**
+   * Sleep one polling interval unless the deadline passed.
+   *
+   * The caller checks the status after each sleep, also after the one that
+   * reaches the deadline, so that an event in the last interval is not lost.
+   *
+   * \retval true   Slept one interval.
+   * \retval false  The deadline passed.
+   */
+  bool poll_wait(Deadline const &dl)
+  {
+    if (dl.passed())
       return false;
     l4_usleep(Poll_interval_us);
-    *waited_us += Poll_interval_us;
     return true;
   }
 
@@ -153,13 +205,13 @@ private:
    * Wait for one of the events in `mask`, or poll if there is no interrupt.
    * The caller has to check the status afterwards.
    *
-   * \param mask               Events to wait for, as bits of MIER.
-   * \param[in,out] waited_us  Time waited so far in us, limits the waits.
+   * \param mask  Events to wait for, as bits of MIER.
+   * \param dl    End of the wait.
    *
    * \retval true   An event may have happened.
    * \retval false  Timeout.
    */
-  bool wait_event(l4_uint32_t mask, unsigned *waited_us);
+  bool wait_event(l4_uint32_t mask, Deadline const &dl);
 
   long push(l4_uint32_t word);
   long pop(l4_uint8_t *byte);
@@ -178,12 +230,16 @@ private:
   bool _unmask_at_irq = false;
   unsigned _clock_hz = Default_clock_hz;
   unsigned _tx_depth = 4;
+  l4_uint32_t _mcfgr1 = 0;
+  l4_uint32_t _mcfgr2 = 0;
+  l4_uint32_t _mccr0 = 0;
+  unsigned _failed = 0;
 
   char const *_compatible[2] = {"fsl,imx95-lpi2c", "fsl,imx7ulp-lpi2c"};
 };
 
 void
-Ctrl_lpi2c::configure_timing()
+Ctrl_lpi2c::setup_config()
 {
   // Smallest prescaler for which the SCL period fits the 6 bit CLKLO field.
   unsigned prescale = 0;
@@ -203,28 +259,77 @@ Ctrl_lpi2c::configure_timing()
                 "DATAVD %u\n", _clock_hz, prescale, clklo, clkhi, sethold,
                 datavd);
 
-  wr(Mcfgr1, prescale & 7);
-  wr(Mccr0, (clklo & 0x3f) | ((clkhi & 0x3f) << 8)
-            | ((sethold & 0x3f) << 16) | ((datavd & 0x3f) << 24));
+  _mcfgr1 = prescale & 7;
+  _mccr0 = (clklo & 0x3f) | ((clkhi & 0x3f) << 8)
+           | ((sethold & 0x3f) << 16) | ((datavd & 0x3f) << 24);
+
+  /*
+   * The glitch filters ignore spikes on SCL and SDA of up to
+   * Glitch_filter_cycles cycles of the input clock (83 ns at 24 MHz).
+   *
+   * BBF is set by a START and cleared by a STOP. A START without a STOP, for
+   * example from a glitch or from a transfer cut off by a reset, would keep
+   * the bus busy forever. With the bus idle timeout the controller counts the
+   * bus as idle once SCL and SDA stayed high for Bus_idle_us.
+   */
+  unsigned idle = (_clock_hz >> prescale) / 1000000 * Bus_idle_us;
+  if (idle > Mcfgr2_busidle_max)
+    idle = Mcfgr2_busidle_max;
+  _mcfgr2 = idle | (Glitch_filter_cycles << Mcfgr2_filtscl_shift)
+            | (Glitch_filter_cycles << Mcfgr2_filtsda_shift);
 }
 
 void
-Ctrl_lpi2c::setup(L4Re::Util::Object_registry *registry)
+Ctrl_lpi2c::configure()
 {
-  // Software reset, the configuration registers can only be changed while
-  // the master is disabled.
+  /*
+   * The software reset resets the master logic including the FIFOs. The
+   * configuration registers can only be changed while the master is disabled.
+   */
   wr(Mcr, Mcr_rst);
   wr(Mcr, 0);
 
-  _tx_depth = 1u << (rd(Param) & 0xf);
-
-  configure_timing();
+  wr(Mcfgr1, _mcfgr1);
+  wr(Mcfgr2, _mcfgr2);
+  wr(Mccr0, _mccr0);
   wr(Mier, 0);
   // The transmit flag is set while the FIFO is not full, the receive flag as
   // soon as there is a byte.
   wr(Mfcr, (_tx_depth - 1) & 0xf);
   wr(Mcr, Mcr_men);
   clear_flags();
+}
+
+void
+Ctrl_lpi2c::recover()
+{
+  configure();
+
+  /*
+   * A reset of the controller in the middle of a transfer can leave a device
+   * in the middle of a byte it sends, holding SDA low. The device releases
+   * SDA after at most nine SCL clocks: the rest of its byte and the
+   * acknowledge bit. The address byte of a START gives these nine clocks: 8
+   * bits and the acknowledge bit. The general call has only zero bits, so the
+   * master does not lose the arbitration against the device. The STOP then
+   * ends the transfer.
+   */
+  wr(Mtdr, Cmd_start | General_call);
+  wr(Mtdr, Cmd_stop);
+  Deadline dl(Poll_timeout_us);
+  while (!(rd(Msr) & (Msr_sdf | Msr_errors)) && poll_wait(dl))
+    ;
+
+  // A general call that no device acknowledges stops the master with NDF.
+  configure();
+}
+
+void
+Ctrl_lpi2c::setup(L4Re::Util::Object_registry *registry)
+{
+  _tx_depth = 1u << (rd(Param) & 0xf);
+  setup_config();
+  configure();
 
   if (_irq.is_valid())
     L4Re::chkcap(registry->register_obj(&_irq_handler, _irq),
@@ -235,10 +340,14 @@ Ctrl_lpi2c::setup(L4Re::Util::Object_registry *registry)
 }
 
 bool
-Ctrl_lpi2c::wait_event(l4_uint32_t mask, unsigned *waited_us)
+Ctrl_lpi2c::wait_event(l4_uint32_t mask, Deadline const &dl)
 {
   if (!_irq.is_valid())
-    return poll_wait(waited_us);
+    return poll_wait(dl);
+
+  unsigned left = dl.left_us();
+  if (!left)
+    return false;
 
   // Enabling an event that already happened raises the interrupt at once.
   // The wait includes the unmask of the interrupt at the IRQ object.
@@ -247,23 +356,22 @@ Ctrl_lpi2c::wait_event(l4_uint32_t mask, unsigned *waited_us)
     _icu->unmask(_irq_num);
   l4_msgtag_t tag =
     _irq->receive(l4_timeout(L4_IPC_TIMEOUT_NEVER,
-                             l4_timeout_from_us(Poll_timeout_us)));
+                             l4_timeout_from_us(left)));
   wr(Mier, 0);
 
-  // Count every wake up, so that a wake up without progress does not go on
-  // forever.
-  *waited_us += Poll_interval_us;
-  if (l4_ipc_error(tag, l4_utcb()))
-    return false;
-
-  return *waited_us < Poll_timeout_us;
+  /*
+   * Only the timeout ends the wait. After the interrupt or any other IPC error,
+   * such as a canceled receive, the caller checks the status and waits again
+   * until the deadline.
+   */
+  return l4_ipc_error(tag, l4_utcb()) != L4_IPC_RETIMEOUT;
 }
 
 /// Write one word into the transmit FIFO.
 long
 Ctrl_lpi2c::push(l4_uint32_t word)
 {
-  unsigned waited = 0;
+  Deadline dl(Poll_timeout_us);
   while (true)
     {
       if (rd(Msr) & Msr_errors)
@@ -275,7 +383,7 @@ Ctrl_lpi2c::push(l4_uint32_t word)
           return L4_EOK;
         }
 
-      if (!wait_event(Mier_tdie | Mier_errors, &waited))
+      if (!wait_event(Mier_tdie | Mier_errors, dl))
         return -L4_EIO;
     }
 }
@@ -284,7 +392,7 @@ Ctrl_lpi2c::push(l4_uint32_t word)
 long
 Ctrl_lpi2c::pop(l4_uint8_t *byte)
 {
-  unsigned waited = 0;
+  Deadline dl(Poll_timeout_us);
   while (true)
     {
       l4_uint32_t v = rd(Mrdr);
@@ -298,7 +406,7 @@ Ctrl_lpi2c::pop(l4_uint8_t *byte)
       if (rd(Msr) & Msr_errors)
         return -L4_EIO;
 
-      if (!wait_event(Mier_rdie | Mier_errors, &waited))
+      if (!wait_event(Mier_rdie | Mier_errors, dl))
         return -L4_EIO;
     }
 }
@@ -307,7 +415,7 @@ Ctrl_lpi2c::pop(l4_uint8_t *byte)
 long
 Ctrl_lpi2c::wait_stop()
 {
-  unsigned waited = 0;
+  Deadline dl(Poll_timeout_us);
   while (true)
     {
       l4_uint32_t msr = rd(Msr);
@@ -317,7 +425,7 @@ Ctrl_lpi2c::wait_stop()
       if (msr & Msr_sdf)
         return L4_EOK;
 
-      if (!wait_event(Mier_sdie | Mier_errors, &waited))
+      if (!wait_event(Mier_sdie | Mier_errors, dl))
         return -L4_EIO;
     }
 }
@@ -327,22 +435,25 @@ void
 Ctrl_lpi2c::abort_transfer()
 {
   l4_uint32_t msr = rd(Msr);
-  warn().printf("Transfer failed: MSR 0x%x\n", msr);
+  if (!_failed++)
+    warn().printf("Transfer failed: MSR 0x%x\n", msr);
 
   reset_fifos();
   clear_flags();
 
   // A NAK or lost arbitration leaves the bus owned by the master.
-  if (rd(Msr) & (Msr_mbf | Msr_bbf))
+  if (bus_busy())
     {
       wr(Mtdr, Cmd_stop);
-      unsigned waited = 0;
-      while (!(rd(Msr) & Msr_sdf) && wait_event(Mier_sdie, &waited))
+      Deadline dl(Poll_timeout_us);
+      while (!(rd(Msr) & Msr_sdf) && wait_event(Mier_sdie, dl))
         ;
     }
 
-  reset_fifos();
-  clear_flags();
+  if (bus_busy())
+    recover();
+  else
+    configure();
 }
 
 long
@@ -355,12 +466,17 @@ Ctrl_lpi2c::transfer(l4_uint16_t addr, l4_uint8_t const *wbuf, unsigned wlen,
   trace().printf("Transfer to 0x%x: %u bytes write, %u bytes read\n", addr,
                  wlen, rlen);
 
-  unsigned waited = 0;
-  while (rd(Msr) & (Msr_mbf | Msr_bbf))
-    if (!poll_wait(&waited))
+  Deadline dl(Busy_timeout_us);
+  while (bus_busy())
+    if (!poll_wait(dl))
       {
-        warn().printf("Bus busy\n");
-        return -L4_EBUSY;
+        recover();
+        if (bus_busy())
+          {
+            if (!_failed++)
+              warn().printf("Bus busy\n");
+            return -L4_EBUSY;
+          }
       }
 
   reset_fifos();
@@ -402,6 +518,11 @@ Ctrl_lpi2c::transfer(l4_uint16_t addr, l4_uint8_t const *wbuf, unsigned wlen,
     }
 
   clear_flags();
+  if (_failed)
+    {
+      warn().printf("Transfers work again, %u failed\n", _failed);
+      _failed = 0;
+    }
   return L4_EOK;
 }
 
